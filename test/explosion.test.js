@@ -2,96 +2,95 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { create, width, height, palette, frames, fps } = require('../explosion.js');
 
-test('seeking between different poses reproduces every pixel', () => {
-  const generator = create(43456);
-  const before = generator.frame(15);
-  generator.frame(36);
-  assert.deepEqual(generator.frame(15), before);
-  assert.deepEqual(create(43456).frame(15), before);
-  assert.notDeepEqual(create(43457).frame(15), before);
-});
+const seeds = [43456, 0, 555, 0xffffffff];
 
-test('a direct jump to the smoke replays the same flow as sequential playback', () => {
+test('every pose is reproducible when jumping backwards through the blast', () => {
   const player = create(43456);
+  const playback = Array.from({length: frames}, (_, i) => player.frame(i));
   const scrub = create(43456);
-  const smoke = scrub.frame(36);
-  const fire = scrub.frame(12);
-  for (let i = 0; i <= 36; i++) {
-    const frame = player.frame(i);
-    if (i === 12) assert.deepEqual(frame, fire);
-    if (i === 36) assert.deepEqual(frame, smoke);
+  for (let i = frames - 1; i >= 0; i--) {
+    assert.deepEqual(scrub.frame(i), playback[i]);
   }
-  assert.deepEqual(scrub.frame(36), smoke);
+  assert.notDeepEqual(create(43457).frame(8), playback[8]);
 });
 
-test('the ground flash expands beyond the jet, fragments and clears', () => {
-  for (const seed of [43456, 0, 555]) {
-    const generator = create(seed);
-    function skirt(frame) {
-      const data = generator.frame(frame - 1);
-      let reach = 0, area = 0;
-      for (let i = 148 * width; i < data.length; i++) {
-        const distance = Math.abs(i % width - width / 2);
-        if (data[i] < 7 || distance <= 24) continue;
-        reach = Math.max(reach, distance);
-        area++;
-      }
-      return {reach, area};
-    }
-    const start = skirt(5), peak = skirt(7), fading = skirt(9);
-    assert.ok(start.reach > 0 && peak.reach > start.reach);
-    assert.ok(fading.reach > peak.reach && fading.area < peak.area);
-    assert.equal(skirt(12).area, 0);
-  }
-});
-
-test('the fading smoke has a rounded crown with room above it', () => {
-  for (const seed of [43456, 0, 32302]) {
-    const data = create(seed).frame(43);
-    // Ignore isolated specks when tracing the top of the cloud.
-    const profile = Array.from({length: width}, (_, x) => {
-      for (let y = 0; y < height - 2; y++) {
-        const i = y * width + x;
-        if (data[i] && data[i + width] && data[i + width * 2]) return y;
-      }
-      return undefined;
-    });
-    const average = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
-    const center = profile.slice(56, 72).filter(Number.isFinite);
-    const sides = profile.slice(40, 48).concat(profile.slice(80, 88)).filter(Number.isFinite);
-    assert.ok(Math.min(...profile.filter(Number.isFinite)) > 2);
-    assert.ok(average(center) + 3 < average(sides));
-  }
-});
-
-test('sprites stay inside the canvas and go from flash to smoke to empty', () => {
+test('the 24 frames leave a transparent border around the tallest rays and widest dust', () => {
+  assert.equal(frames, 24);
   assert.equal(fps, 30);
-  for (const seed of [43456, 0, 0xffffffff]) {
+  assert.equal(palette[0], null);
+  for (const seed of seeds) {
     const generator = create(seed);
-    const states = [];
-    for (let f = 0; f < frames; f++) {
-      const data = generator.frame(f);
-      assert.equal(data.length, width * height);
-      const counts = Array(palette.length).fill(0);
-      for (let i = 0; i < data.length; i++) {
-        const c = data[i];
-        if (c === 0) continue;
-        assert.ok(c < palette.length);
-        assert.ok(i >= width && i < data.length - width && i % width > 0 && i % width < width - 1);
-        counts[c]++;
-      }
-      const sum = (a, b) => a + b;
-      states.push({
-        smoke: counts.slice(1, 7).reduce(sum),
-        fire: counts.slice(7).reduce(sum),
-        white: counts[15],
+    for (let t = 0; t < frames; t++) {
+      const pixels = generator.frame(t);
+      assert.equal(pixels.length, width * height);
+      assert.ok(pixels.some(Boolean));
+      pixels.forEach((color, i) => {
+        if (!color) return;
+        assert.ok(color < palette.length);
+        assert.ok(i >= width && i < pixels.length - width && i % width > 0 && i % width < width - 1,
+          `clipped seed ${seed} frame ${t} at ${i}`);
       });
     }
-    assert.ok(states[8].white > 500);
-    assert.ok(states[14].fire > 4000);
-    assert.ok(states[28].fire > 100 && states[28].smoke > 100);
-    assert.ok(states[36].smoke > 2000 && states[36].fire === 0);
-    assert.ok(states[46].smoke > 0 && states[46].smoke < states[36].smoke);
-    assert.deepEqual(states.at(-1), {smoke: 0, fire: 0, white: 0});
+  }
+});
+
+// The upper and lower fire fronts cool at different rates. Count flame
+// separately from the dust rolling in front of it and the lifted black smoke.
+function measure(pixels) {
+  let area = 0, white = 0, top = height, ground = 0, farDust = 0;
+  let crown = 0, belt = 0, smoke = 0, isolated = 0, sumY = 0;
+  pixels.forEach((color, i) => {
+    if (!color) return;
+    const x = i % width - width / 2;
+    const y = Math.floor(i / width);
+    area++;
+    sumY += y;
+    top = Math.min(top, y);
+    if (color === palette.length - 1) white++;
+    if (color >= 8) {
+      if (y < 65) crown++;
+      else belt++;
+    } else if (y > 105) {
+      ground++;
+      if (Math.abs(x) >= 40) farDust++;
+    } else if (y < 65) {
+      smoke++;
+    }
+    if (!pixels[i - 1] && !pixels[i + 1] && !pixels[i - width] && !pixels[i + width]) isolated++;
+  });
+  return {area, white, top, ground, farDust, crown, belt, smoke, isolated, center: sumY / area};
+}
+
+test('the low flash erupts into tall rays, then two fiery banks and a widening dust ring', () => {
+  for (const seed of seeds) {
+    const {frame} = create(seed);
+    const flash = measure(frame(0)), jet = measure(frame(5)), peak = measure(frame(8));
+    assert.ok(flash.white > 800 && flash.ground === 0);
+    assert.ok(jet.white > flash.white && jet.top < flash.top - 35);
+    assert.ok(peak.crown > 2000 && peak.belt > 2500 && peak.white < jet.white / 4);
+    assert.ok(peak.ground > 800 && peak.farDust > 0);
+    const cooling = measure(frame(11));
+    assert.ok(cooling.smoke > 1000 && cooling.belt > cooling.crown);
+    assert.ok(cooling.farDust > peak.farDust);
+  }
+});
+
+test('embers go dark before the cloud lifts off and disintegrates', () => {
+  for (const seed of seeds) {
+    const {frame} = create(seed);
+    const embers = measure(frame(13));
+    assert.ok(embers.crown + embers.belt > 500 && embers.white === 0);
+    let previous = measure(frame(15));
+    assert.ok(previous.ground > 800 && previous.smoke > 2000);
+    for (let t = 16; t < frames; t++) {
+      const current = measure(frame(t));
+      assert.equal(current.crown + current.belt, 0);
+      assert.ok(current.area < previous.area);
+      if (t === 19) assert.ok(current.smoke > 1800 && current.ground > 100);
+      previous = current;
+    }
+    assert.equal(previous.ground, 0);
+    assert.ok(previous.center < height / 3 && previous.area < 250);
+    assert.ok(previous.isolated > previous.area / 3);
   }
 });
