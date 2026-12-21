@@ -185,6 +185,7 @@ const Explosion = (() => {
     const temperature = new Float32Array(count);
     const cooling = new Float32Array(count);
     const curls = new Float32Array(count);
+    const radiance = new Float32Array(count);
     const flow = [];
     let density, heatMap;
 
@@ -201,11 +202,12 @@ const Explosion = (() => {
     // Merge material properties before lighting and palette quantization.
     // Two overlapping fronts exchange heat, shade and relief over a depth
     // range instead of cutting one silhouette out of the other.
-    function deposit(i, z, light, heat, cold, curl) {
+    function deposit(i, z, light, heat, cold, curl, feather = 0) {
       const before = depth[i];
-      const w = clamp(0.5 + (z - before) / 24);
+      const blend = clamp(0.5 + (z - before) / 24);
+      const w = blend * (before < -90 ? 1 : 1 - feather);
       if (w === 0) return;
-      depth[i] = mix(before, z, w) + 12 * w * (1 - w);
+      depth[i] = mix(before, z, w) + 12 * w * (1 - blend);
       tone[i] = mix(tone[i], light, w);
       temperature[i] = mix(temperature[i], heat, w);
       cooling[i] = mix(cooling[i], cold, w);
@@ -238,7 +240,7 @@ const Explosion = (() => {
       u: signed(), v: random(), w: random(), drift: signed(), life: random(),
     }));
 
-    function lobesAt(t, bank) {
+    function lobesAt(t, bank, dome) {
       const puffs = [];
       const expansion = smooth(6, 14, t);
       const smoke = smooth(15, 21, t);
@@ -255,11 +257,13 @@ const Explosion = (() => {
         const orbitX = (dx * (Math.cos(angle) - 1) - dy * Math.sin(angle)) * swing;
         const orbitY = (dy * (Math.cos(angle) - 1) + dx * Math.sin(angle)) * swing;
         const x = p.x * (0.88 + 0.12 * expansion + 0.13 * separate) + 2.16 * Math.cos(phase) + orbitX;
+        // Keep the middle buoyant as the outer rolls drift down the sides.
         const y = (p.y + 1.26 * orbitY) * (1 - separate * 0.19) + 2.04 * Math.sin(phase)
-          + (bank ? -1 : 1) * (expansion - 0.5) * 3;
+          + (bank ? -1 : 1) * (expansion - 0.5) * 3
+          + dome * (6.2 * clamp(x * x / 480) - 1.25);
         const z = p.z + 3 * Math.sin(phase - 1);
         const r = 1.04 + 0.102 * Math.cos(phase) - separate * (0.4 + 0.17 * Math.sin(phase));
-        const rx = p.rx * r, ry = p.ry * r * (1 + separate * 0.41);
+        const rx = p.rx * r, ry = p.ry * r * (1 + separate * 0.52);
         const rz = (rx + ry) * 0.46;
         puffs.push({x, y, z, ix: 1 / rx, iy: 1 / ry, rz, heat: p.heat, small: false});
         for (const c of p.children) {
@@ -280,7 +284,8 @@ const Explosion = (() => {
     }
 
     function cloud(t, bank, cx, cy, rx, ry, offset, heat) {
-      const puffs = lobesAt(t, bank);
+      const dome = smooth(20.5, 26, t);
+      const puffs = lobesAt(t, bank, dome);
       const smoke = smooth(12.5, 19, t);
       const softness = 0.7 + 1.8 * smoke;
       const length = bank ? 28 : 31;
@@ -288,8 +293,9 @@ const Explosion = (() => {
       const spin = bank
         ? curve(t, [5, -0.75, 9, 0.35, 13, 1.6, 15, 1.85, 18, 0.26, 23, -0.25])
         : -1.05 * Math.sin((t - 6) * 0.26);
+      const forming = 1 - smooth(5.7, 10.7, t);
       const fade = smooth(21, 30, t);
-      const top = Math.max(1, Math.floor(cy - ry * 1.48));
+      const top = Math.max(1, Math.floor(cy - ry * 1.48 - 2 * dome));
       const bottom = Math.min(floor, Math.ceil(cy + ry * 1.48));
       const radius = Math.ceil(rx * 1.44 + Math.abs(cx));
       const twistX = 4 * Math.sin(t * 0.36) + roll * 12;
@@ -301,12 +307,19 @@ const Explosion = (() => {
       const leftY = 9 - 4 * Math.sin(t * 0.5 - 1), rightY = 9 - 4 * Math.sin(t * 0.5 + 1);
 
       for (let y = top; y <= bottom; y++) {
-        const v = (y - cy) * sy;
-        const under = smooth(-10, 22, v);
-        const curl = (bank ? smooth(-10, 24, v) : smooth(4, 26, v) * 0.8)
+        const rowY = (y - cy) * sy;
+        const under = smooth(-10, 22, rowY);
+        const seam = Math.max(0.81 * smooth(1, 26, rowY), bank ? 0.52 * smooth(-7, -27, rowY) : 0);
+        const curl = (bank ? smooth(-10, 24, rowY) : smooth(4, 26, rowY) * 0.8)
           * (1 - smooth(14, 18, t));
+        // The flanks turn down as the last smoke spreads. Leave headroom
+        // for tall rolls to disperse without hitting the top of the sprite.
+        const arc = dome * (1 - smooth(0, 29, rowY)) * sy;
+        const lift = 0.3 - 8 * smooth(5.8, 0, y);
         for (let x = -radius; x <= radius; x++) {
           const u = (x - cx) * mirror * sx;
+          const swell = arc ? 1.55 * Math.cos(0.26 * u + t * 0.39 + 7 * roll) : 0;
+          const v = rowY + arc * (lift + swell - 4.3 * smooth(0, 26, Math.abs(u)));
           if (u * u + v * v > 1680) continue;
           const i = y * width + x + width / 2;
           // A broad vortex for the main curl, smaller eddies for the folds.
@@ -358,7 +371,35 @@ const Explosion = (() => {
             + (bank ? 0.66 * weight : 0);
           const cold = t + 0.65 - (bank ? 0.6 : 0) + 0.55 * large + 0.3 * fine
             - temp + (bank ? 0.078 * v : -0.042 * v) - (bank ? 1.24 * weight : 0);
-          deposit(i, z, light, warmth, cold, curl);
+          // While the column is erupting, let the connected jet show through
+          // the shallow edges before the rolling fronts acquire their relief.
+          const feather = forming * Math.max(seam, 0.84 * smooth(0.79, 0.19, cover));
+          deposit(i, z, light, warmth, cold, curl, feather);
+        }
+      }
+    }
+
+    // Group the fine filaments into wider strokes only in the lower fire.
+    // Combine light before mapping it to the palette, preserving the outline.
+    function groupFlames(out, t, front) {
+      const strength = 0.61 * smooth(7.7, 10.2, t) * (1 - smooth(13.2, 16.5, t));
+      if (!strength) return;
+      for (let y = Math.floor(front - 24); y <= floor + 2; y++) {
+        const amount = strength * smooth(front - 24, front + 17, y);
+        for (let x = 2; x < width - 2; x++) {
+          const i = y * width + x;
+          if (out[i] < 7) continue;
+          let sum = 0, weight = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const j = i + dy * width + dx;
+              const w = 5 - dx * dx - dy * dy;
+              if (w <= 0 || out[j] < 7) continue;
+              sum += radiance[j] * w;
+              weight += w;
+            }
+          }
+          out[i] = fire(mix(radiance[i], sum / weight, amount));
         }
       }
     }
@@ -371,6 +412,7 @@ const Explosion = (() => {
       const cy = headY(t);
       const front = frontY(t);
       const draft = smooth(5.6, 8.4, t) * (1 - smooth(13, 16.6, t));
+      const relief = 0.58 + 0.42 * smooth(5.7, 10.7, t);
       const phase = 0.8 * t;
       const wind = lean * smooth(6, 24, t);
       for (let i = width * 2; i < count - width * 2; i++) {
@@ -382,7 +424,12 @@ const Explosion = (() => {
         const edge = Math.min(l, r, up, down) < -90;
         const occlusion = clamp((Math.max(l, r, up, down) - z - 1.1) * 0.24);
         const rim = clamp((z - Math.min(l, r, up, down) - 2) * 0.14);
-        const ink = edge ? 0.57 : (0.3 * rim + 0.58 * occlusion) * (1 - 0.4 * gas);
+        let ink = edge ? 0.57 : (0.3 * rim + 0.58 * occlusion) * (1 - 0.4 * gas) * relief;
+        // A hot jet already behind the cap is an interior fold, even at
+        // the first row of the new volume. Keep its light along the join.
+        const jet = out[i] - 7;
+        const overlap = jet >= 0 ? 1 - smooth(cy - 2, cy + 12, y) : 0;
+        if (overlap) ink *= 1 - overlap * smooth(0, 5, jet);
         const d = density[i], fuel = heatMap[i];
         // Shade the folds carried by the current. Once cool, they provide
         // most of the relief and the original lobes only guide the outline.
@@ -401,6 +448,7 @@ const Explosion = (() => {
         const filament = Math.abs(fuel + 0.28 * d + 0.37 * fold + 0.35 * wrinkle);
         glow += (0.62 + 0.55 * gas) * d + 1.06 * fuel;
         glow += curls[i] * (2.5 - 7.9 * filament + 1.8 * fold + wrinkle);
+        if (overlap) glow = mix(glow, Math.max(glow, jet), overlap);
         // The hot inner filaments continue through the dark underside of
         // the advancing front. Their branches follow the same moving folds.
         if (draft > 0 && y > cy && !edge) {
@@ -414,17 +462,20 @@ const Explosion = (() => {
           glow = mix(glow, Math.max(glow, flare), strength);
         }
         const burning = cold < 15.2 ? glow > -1.45 : cold < 17.85 && glow > (cold - 15.2) * 0.57;
+        radiance[i] = clamp(glow, -1, 9);
         let color = burning ? fire(glow) : soot(smoke);
         if (t > 21) {
           // Holes open up between the rolling puffs, then eat through them.
           const erosion = 0.55 * d + 0.42 * fuel + 0.28 * noise(x * 0.33 + d, y * 0.33 + fuel)
             + 0.22 * noise(x * 0.89 + fuel, y * 0.89 + d) + 0.28 * s;
-          const threshold = 2 * decay - 1.08 + (y - 24) * 0.008;
+          const threshold = 2 * decay - 1.08 + (y - 24) * 0.008
+            + decay * clamp((10 - z) * 0.011, -0.14, 0.16);
           if (erosion < threshold) continue;
           if (erosion < threshold + 0.15) color = 1;
         }
         out[i] = color;
       }
+      groupFlames(out, t, front);
     }
 
     // One spine runs from the ignition point into the cap. Its radius
@@ -436,6 +487,9 @@ const Explosion = (() => {
       const fade = smooth(21, 27.3, t);
       const wisps = smooth(14, 23, t);
       const pulse = 1 - smooth(6.1, 10.8, t);
+      // Fill the pinched waist only during the first upward rush.
+      const burst = 1 - smooth(6.7, 9.15, t);
+      const bridge = 2.25 * smooth(5.25, 6.7, t) * burst;
       const top = cy - ry * 0.5;
       const bodyWidth = curve(t, [5, 17, 6, 21, 8, 23, 11, 25, 15, 28, 21, 24, 25, 18, 28, 6]);
       const coreHeat = curve(t, [5, 3.4, 6, 3.5, 7.6, 5.25, 9, 3.8, 11, 1.35, 13, -0.5, 16, -4.5]);
@@ -443,12 +497,13 @@ const Explosion = (() => {
       for (let y = Math.floor(top); y < Math.min(floor + 3, end + 5); y++) {
         const v = clamp((y - shoulder) / (end - shoulder), 0, 1.16);
         const neck = smooth(cy - 6, shoulder, y);
-        const waist = mix(rx * 0.83, Math.max(bodyWidth, fw * 0.86), neck);
+        const waist = mix(rx * 0.83, Math.max(bodyWidth, fw * 0.86), neck)
+          + bridge * (1 - smooth(0, 0.6, v));
         const cone = Math.sqrt(Math.max(0, 1 - v ** (3 + 1.7 * pulse))) * (1 - 0.19 * v);
         const draw = 1 - (1.06 + 0.13 * wisps) * v;
         const radius = waist * mix(cone, draw, root) * smooth(top, cy, y);
         const shift = wind * (1 - 0.6 * neck) + 2.1 * Math.sin(t * 0.49 + v * 4) * root;
-        const fireBase = mix(coreHeat, groundHeat, smooth(0, 0.7, v));
+        const fireBase = mix(coreHeat - 0.74 * burst, groundHeat, smooth(0, 0.7, v));
         const split = wisps * smooth(0.23, 0.72, v);
         for (let x = -36; x <= 36; x++) {
           const i = y * width + x + width / 2;
@@ -496,10 +551,42 @@ const Explosion = (() => {
           let c;
           if (plume < 1 && jet > 1 && y <= ridge) {
             c = fire(14.4 - 17 * u * u - 14 * Math.max(0, plume) ** 1.52 + stripe);
-          } else if (Math.abs(y - y0) < Math.min(h, 5) * bowl) {
-            c = t < 3 ? soot(3.8 - 3 * d) : fire(1.4 - 1.6 * u * u + stripe + 5.3 * Math.max(0, v));
+          } else if (t < 3 && Math.abs(y - y0) < h * bowl) {
+            c = soot(3.8 - 3 * d);
           } else continue;
           out[i] = c;
+        }
+      }
+    }
+
+    // The flash spreads along the ground while the foot of the jet lifts.
+    // Sample in expanding coordinates so breaks in the rim travel with it.
+    function groundFlash(out, t) {
+      const radius = curve(t, [3.5, 20, 4.4, 23, 5.25, 27, 6.6, 35, 9.6, 48]);
+      const spread = smooth(4.4, 9.35, t);
+      const thickness = 5 + 1.25 * spread;
+      const origin = floor - 5 - smooth(3.5, 5.25, t);
+      const scatter = smooth(7.75, 9.5, t);
+      const reach = Math.ceil(radius * 1.15);
+      for (let x = -reach; x <= reach; x++) {
+        const u = x / radius;
+        const lift = noise(u * 9, 12) * (0.55 + 1.7 * spread);
+        for (let y = floor - 17; y <= floor + 5; y++) {
+          const i = y * width + x + width / 2;
+          const v = (y - origin + lift) / thickness;
+          const grain = noise(22 * u, 3.2 * v);
+          const patch = noise(8 * u, 1.8 * v + 5);
+          const r = Math.sqrt(u * u + v * v) + (0.03 + 0.1 * spread) * grain;
+          const outer = 1 - r;
+          const inner = r + 0.42 - 1.8 * spread;
+          const mass = Math.min(outer, inner) + (0.04 + 0.15 * spread) * patch - 0.25 * scatter
+            + spread * (0.17 * grain - 0.68 * (1 - Math.abs(u)));
+          if (mass < 0) continue;
+          const light = 1.1 + 6.3 * smooth(0, 0.39 - 0.25 * spread, mass) + 1.3 * patch
+            + 0.7 * grain + 1.5 * v - 1.8 * spread;
+          // The hot inner lip shines into the base without drawing a line across it.
+          const glow = Math.max(light - 12 * spread * smooth(0.65, 0.06, Math.abs(u)), outer * 10 - spread * 13);
+          out[i] = Math.max(out[i], fire(glow));
         }
       }
     }
@@ -550,7 +637,7 @@ const Explosion = (() => {
         const wind = lean * smooth(6, 24, t);
         const cy = headY(t);
         const rx = curve(t, [5, 6, 6, 14, 7, 20, 8, 25, 9, 30, 12, 31, 22, 32, 29, 30]);
-        const ry = curve(t, [5, 9, 6, 19, 7, 28, 10, 31, 13, 27, 20, 25, 25, 19, 29, 13]);
+        const ry = curve(t, [5, 9, 6, 19, 7, 28, 10, 31, 13, 27, 20, 25, 25, 19, 29, 14.5]);
         const heat = curve(t, [5, 1, 6.5, 3.6, 8.2, 4, 9.6, 2.1, 11.4, 0.9, 13, -0.35,
           14.5, -1.95, 16.5, -3.9, 19, -6]);
         const fy = frontY(t);
@@ -566,6 +653,7 @@ const Explosion = (() => {
         }
         shadeClouds(out, t);
       }
+      if (t >= 3.5 && t < 9.6) groundFlash(out, t);
       flecks(out, t);
       return out;
     }

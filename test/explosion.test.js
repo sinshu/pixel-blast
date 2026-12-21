@@ -24,6 +24,46 @@ test('a direct jump to the smoke replays the same flow as sequential playback', 
   assert.deepEqual(scrub.frame(36), smoke);
 });
 
+test('the ground flash expands beyond the jet, fragments and clears', () => {
+  for (const seed of [43456, 0, 555]) {
+    const generator = create(seed);
+    function skirt(frame) {
+      const data = generator.frame(frame - 1);
+      let reach = 0, area = 0;
+      for (let i = 148 * width; i < data.length; i++) {
+        const distance = Math.abs(i % width - width / 2);
+        if (data[i] < 7 || distance <= 24) continue;
+        reach = Math.max(reach, distance);
+        area++;
+      }
+      return {reach, area};
+    }
+    const start = skirt(5), peak = skirt(7), fading = skirt(9);
+    assert.ok(start.reach > 0 && peak.reach > start.reach);
+    assert.ok(fading.reach > peak.reach && fading.area < peak.area);
+    assert.equal(skirt(12).area, 0);
+  }
+});
+
+test('the fading smoke has a rounded crown with room above it', () => {
+  for (const seed of [43456, 0, 32302]) {
+    const data = create(seed).frame(43);
+    // Ignore isolated specks when tracing the top of the cloud.
+    const profile = Array.from({length: width}, (_, x) => {
+      for (let y = 0; y < height - 2; y++) {
+        const i = y * width + x;
+        if (data[i] && data[i + width] && data[i + width * 2]) return y;
+      }
+      return undefined;
+    });
+    const average = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
+    const center = profile.slice(56, 72).filter(Number.isFinite);
+    const sides = profile.slice(40, 48).concat(profile.slice(80, 88)).filter(Number.isFinite);
+    assert.ok(Math.min(...profile.filter(Number.isFinite)) > 2);
+    assert.ok(average(center) + 3 < average(sides));
+  }
+});
+
 test('sprites stay inside the canvas and go from flash to smoke to empty', () => {
   assert.equal(fps, 30);
   for (const seed of [43456, 0, 0xffffffff]) {
